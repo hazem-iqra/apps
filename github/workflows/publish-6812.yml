@@ -1,0 +1,53 @@
+name: Publish exact Itqan 6.8.12 draft asset
+on: workflow_dispatch
+permissions:
+  contents: write
+concurrency: publish-itqan-6-8-12
+jobs:
+  publish:
+    if: github.repository == 'hazem-iqra/apps' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Find the exact draft, verify and retain only one APK
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          tag=v6.8.12
+          apk=Itqan-English-Academy-6.8.12.apk
+          expected=c53da8846cff005a4e5b18574ca77f43cb90ea67cdbfa76ce72453b38d203b84
+          work=$(mktemp -d); cd "$work"
+          gh api "repos/$repo/releases?per_page=30" > releases.json
+          jq -c --arg t "$tag" '[.[]|select(.tag_name==$t)]|map({id,tag_name,draft,assets:[.assets[]|{id,name,size,state}]})' releases.json
+          draft=$(jq -er --arg t "$tag" '[.[]|select(.tag_name==$t and .draft==true)]|if length==1 then .[0].id else error("no unique exact draft") end' releases.json)
+          [[ "$draft" =~ ^[0-9]+$ ]]
+          read_assets(){ gh api "repos/$repo/releases/$draft/assets?per_page=30"; }
+          read_assets > assets.json
+          jq -c 'map({id,name,size,state})' assets.json
+          jq -e 'sort_by(.name)|map([.name,.size,.state])==[["itqan-6.8.12-transfer.part-00",23000000,"uploaded"],["itqan-6.8.12-transfer.part-01",23000000,"uploaded"],["itqan-6.8.12-transfer.part-02",14183857,"uploaded"]]' assets.json
+          download(){ local id=$1 name=$2; [[ "$id" =~ ^[0-9]+$ ]]; gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$id" > "$name"; }
+          for part in 00 01 02; do
+            name="itqan-6.8.12-transfer.part-$part"
+            aid=$(jq -er --arg n "$name" '.[]|select(.name==$n)|.id' assets.json)
+            download "$aid" "$name"
+          done
+          cat itqan-6.8.12-transfer.part-{00,01,02} > "$apk"
+          test "$(stat -c '%s' "$apk")" = 60183857
+          printf '%s  %s\n' "$expected" "$apk" | sha256sum -c
+          curl --fail-with-body --silent --show-error --max-time 180 -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/vnd.android.package-archive' --data-binary "@$apk" "https://uploads.github.com/repos/$repo/releases/$draft/assets?name=$apk" > apk.json
+          aid=$(jq -er --arg n "$apk" 'select(.name==$n and .size==60183857 and .state=="uploaded")|.id' apk.json)
+          download "$aid" verified.apk
+          printf '%s  %s\n' "$expected" 'verified.apk' | sha256sum -c
+          for part in 00 01 02; do
+            name="itqan-6.8.12-transfer.part-$part"
+            aid=$(jq -er --arg n "$name" '.[]|select(.name==$n)|.id' assets.json)
+            [[ "$aid" =~ ^[0-9]+$ ]]
+            gh api --method DELETE "repos/$repo/releases/assets/$aid"
+          done
+          read_assets > final-assets.json
+          jq -e --arg n "$apk" 'length==1 and .[0].name==$n and .[0].size==60183857 and .[0].state=="uploaded"' final-assets.json
+          gh api "repos/$repo/releases/$draft" | jq -e --arg t "$tag" '.draft and .tag_name==$t'
+          gh api --method PATCH "repos/$repo/releases/$draft" -F draft=false --jq '{tag_name,draft,html_url,assets:[.assets[]|{name,browser_download_url,size}]}'
